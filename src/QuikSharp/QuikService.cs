@@ -147,7 +147,16 @@ namespace QuikSharp
             if (!IsStarted) return false;
             IsStarted = false;
 
+            _connectedMre.Reset();
             _cts.Cancel();
+
+            foreach (var id in Responses.Keys.ToList())
+            {
+                if (Responses.TryRemove(id, out var response))
+                {
+                    response.Key.TrySetCanceled();
+                }
+            }
 
             SafeCloseResponseClient();
             SafeCloseCallbackClient();
@@ -156,25 +165,38 @@ namespace QuikSharp
 
             try
             {
-                Task.WaitAll(
-                    new[] { _requestTask, _responseTask, _callbackReceiverTask, _callbackInvokerTask },
-                    7000
-                );
+                var tasks = new[] { _requestTask, _responseTask, _callbackReceiverTask, _callbackInvokerTask };
+
+                try
+                {
+                    Task.WaitAll(tasks, 7000);
+                }
+                catch (AggregateException ae)
+                {
+                    // WaitAll throws for faulted joined tasks; reading the inner exceptions marks them observed.
+                    foreach (var fault in ae.Flatten().InnerExceptions)
+                        Trace.TraceError($"Teardown fault: {fault}");
+                }
+
+                foreach (var task in tasks)
+                {
+                    if (task != null && !task.IsCompleted)
+                    {
+                        // A task past the join budget may fault later; absorb it so the fault stays observed.
+                        task.ContinueWith(t => { var _ = t.Exception; }, TaskScheduler.Default);
+                    }
+                }
             }
             finally
             {
-                foreach (var id in Responses.Keys.ToList())
-                {
-                    if (Responses.TryRemove(id, out var response))
-                    {
-                        response.Key.TrySetCanceled();
-                    }
-                }
+                // The callback pump can Set the gate after the first reset; close it again on exit.
+                _connectedMre.Reset();
 
-                _requestTask?.Dispose();
-                _responseTask?.Dispose();
-                _callbackReceiverTask?.Dispose();
-                _callbackInvokerTask?.Dispose();
+                // Task.Dispose requires a final state; joined-out tasks may still be running.
+                if (_requestTask?.IsCompleted == true) _requestTask.Dispose();
+                if (_responseTask?.IsCompleted == true) _responseTask.Dispose();
+                if (_callbackReceiverTask?.IsCompleted == true) _callbackReceiverTask.Dispose();
+                if (_callbackInvokerTask?.IsCompleted == true) _callbackInvokerTask.Dispose();
 
                 _requestTask = null;
                 _responseTask = null;
@@ -241,9 +263,9 @@ namespace QuikSharp
                                                 else
                                                 {
                                                     Trace.Assert(message.Id.HasValue, "All requests must have correlation id");
-                                                    Responses[message.Id.Value].Key.SetException(new TimeoutException("ValidUntilUTC is less than current time"));
-                                                    KeyValuePair<TaskCompletionSource<IMessage>, Type> tcs; // <IMessage>
-                                                    Responses.TryRemove(message.Id.Value, out tcs);
+                                                    // Guarded removal: the timeout registration or Stop may complete the TCS first.
+                                                    if (Responses.TryRemove(message.Id.Value, out var expired))
+                                                        expired.Key.TrySetException(new TimeoutException("ValidUntilUTC is less than current time"));
                                                 }
                                             }
                                             catch (OperationCanceledException)
@@ -383,18 +405,17 @@ namespace QuikSharp
 
                                                     Trace.Assert(message.Id.HasValue && message.Id > 0);
                                                     // it is a response message
-                                                    if (!Responses.ContainsKey(message.Id.Value))
+                                                    // Remove first: one TryRemove closes the check/remove race with teardown.
+                                                    if (!Responses.TryRemove(message.Id.Value, out var tcs))
                                                         return;
-                                                    KeyValuePair<TaskCompletionSource<IMessage>, Type> tcs;
-                                                    Responses.TryRemove(message.Id.Value, out tcs);
 
                                                     if (!message.ValidUntil.HasValue || message.ValidUntil >= DateTime.UtcNow)
                                                     {
-                                                        tcs.Key.SetResult(message);
+                                                        tcs.Key.TrySetResult(message);
                                                     }
                                                     else
                                                     {
-                                                        tcs.Key.SetException(
+                                                        tcs.Key.TrySetException(
                                                             new TimeoutException("ValidUntilUTC is less than current time"));
                                                     }
                                                 }
@@ -464,7 +485,7 @@ namespace QuikSharp
                     },
                     CancellationToken.None, // NB we use the token for signalling, could use a simple TCS
                     TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default);
+                    TaskScheduler.Default).Unwrap();
 
                 // Callback Task
                 _callbackReceiverTask = Task.Factory.StartNew(async () =>
@@ -544,8 +565,12 @@ namespace QuikSharp
                                 {
                                     //Trace.TraceError(e.ToString());
                                     // handled exception will cause reconnect in the outer loop
-                                    _connectedMre.Reset();
-                                    this.Events.OnDisconnectedFromQuikCall();
+                                    // A planned Stop cancels first; raising Disconnect after it is a false event.
+                                    if (!_cts.IsCancellationRequested)
+                                    {
+                                        _connectedMre.Reset();
+                                        this.Events.OnDisconnectedFromQuikCall();
+                                    }
                                 }
                                 catch (TaskCanceledException ex)
                                 {
@@ -592,7 +617,7 @@ namespace QuikSharp
                     },
                     CancellationToken.None, // NB we use the token for signalling, could use a simple TCS
                     TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default);
+                    TaskScheduler.Default).Unwrap();
 
                 _callbackInvokerTask = Task.Factory.StartNew(async () =>
                     {
@@ -606,7 +631,10 @@ namespace QuikSharp
                                 var message = await _receivedCallbacksChannel.Reader.ReadAsync(cts.Token);
                                 try
                                 {
-                                    ProcessCallbackMessage(message);
+                                    if (IsStarted)
+                                        ProcessCallbackMessage(message);
+                                    else
+                                        Trace.WriteLine("Service stopped, callback dropped");
                                 }
                                 catch (Exception e)
                                 {
@@ -629,7 +657,7 @@ namespace QuikSharp
                     },
                     CancellationToken.None, // NB we use the token for signalling, could use a simple TCS
                     TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default);
+                    TaskScheduler.Default).Unwrap();
             }
             catch (Exception ex)
             {
@@ -1072,10 +1100,10 @@ namespace QuikSharp
                 {
                     response = await tcs.Task.ConfigureAwait(false);
                 }
-                catch (TaskCanceledException ex)
+                catch (OperationCanceledException)
                 {
-                    Trace.TraceError($"Response read faulted: {ex}");
-                    return null;
+                    // Teardown cancellation must reach callers; the outer handler logs and rethrows.
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -1092,6 +1120,11 @@ namespace QuikSharp
                 }
 
                 return (response as TResponse);
+            }
+            catch (OperationCanceledException ex)
+            {
+                Trace.TraceError($"Send cancelled, service stopping: {ex}");
+                throw;
             }
             catch (Exception ex)
             {
